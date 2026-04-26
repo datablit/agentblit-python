@@ -2,7 +2,7 @@
 Minimal example: interactive terminal chat with AgentBlit remote tools.
 
 Environment variables:
-  OPENAI_API_KEY       — LLM provider key (OpenAI, OpenRouter, etc.)  [required]
+  LLM_API_KEY          — LLM provider key (OpenAI, OpenRouter, etc.)  [required]
   AGENTBLIT_API_KEY    — X-API-Key for AgentBlit                      [required]
   AGENTBLIT_URL        — base URL (default https://console.agentblit.com)
   LLM_MODEL            — optional model id (default openai/gpt-4o-mini)
@@ -32,12 +32,12 @@ def _require_env(name: str) -> str:
 
 
 async def main() -> None:
-    openai_key = _require_env("OPENAI_API_KEY")
+    llm_key = _require_env("LLM_API_KEY")
     agentblit_key = _require_env("AGENTBLIT_API_KEY")
 
     agent = Agent(
         model=os.environ.get("LLM_MODEL", "openai/gpt-4o-mini"),
-        api_key=openai_key,
+        api_key=llm_key,
         agentblit_api_key=agentblit_key,
         system_prompt="You are a helpful assistant.",
         max_history=5,

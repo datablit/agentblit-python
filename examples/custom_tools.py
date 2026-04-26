@@ -1,7 +1,7 @@
 """
 Example: register local Python functions as tools alongside AgentBlit tools.
 
-Environment variables: same as basic_agent.py (OPENAI_API_KEY, AGENTBLIT_*, etc.).
+Environment variables: same as basic_agent.py (LLM_API_KEY, AGENTBLIT_*, etc.).
 """
 
 from __future__ import annotations
@@ -40,12 +40,12 @@ def double_value(x: int) -> int:
 
 
 async def main() -> None:
-    openai_key = _require_env("OPENAI_API_KEY")
+    llm_key = _require_env("LLM_API_KEY")
     agentblit_key = _require_env("AGENTBLIT_API_KEY")
 
     agent = Agent(
         model=os.environ.get("LLM_MODEL", "openai/gpt-4o-mini"),
-        api_key=openai_key,
+        api_key=llm_key,
         agentblit_url=os.environ.get(
             "AGENTBLIT_URL", "https://console.agentblit.com"
         ),
