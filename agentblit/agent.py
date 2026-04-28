@@ -23,7 +23,12 @@ _VENDOR_BASE_URLS: dict[str, str] = {
     "openrouter": "https://openrouter.ai/api/v1",
 }
 
-_DEFAULT_TOOL_USAGE_INSTRUCTION = "Use tools when they help answer accurately."
+_DEFAULT_TOOL_USAGE_INSTRUCTION = (
+    "Use tools when they help answer accurately. "
+    "If long-term memory tools are available, use retrieveRelevantMemory to "
+    "recall relevant context and use updateMemory to save important new "
+    "information when needed."
+)
 
 
 def _resolve_vendor_and_model(model: str) -> tuple[str, str]:
@@ -100,6 +105,7 @@ class Agent:
         api_key: str,
         agentblit_url: str = "https://console.agentblit.com",
         agentblit_api_key: str = "",
+        agent_id: Optional[str] = None,
         system_prompt: str = "",
         max_history: int = 5,
         debug: bool = False,
@@ -142,7 +148,7 @@ class Agent:
             summarize_fn=self._summarize_older_messages,
         )
         self._debug = DebugLogger(enabled=debug)
-        self.agent_id = str(uuid.uuid4())
+        self.agent_id = (agent_id or "").strip() or str(uuid.uuid4())
         self.session_id = str(uuid.uuid4())
         self._event_base_url = agentblit_url.rstrip("/")
         self._event_api_key = agentblit_key

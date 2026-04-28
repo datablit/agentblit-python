@@ -54,6 +54,7 @@ asyncio.run(main())
 | `api_key` | `str` | Yes | - | LLM provider API key | Send model requests |
 | `agentblit_api_key` | `str` | Yes | - | AgentBlit API key (`X-API-Key`) | Remote tools + analytics events |
 | `agentblit_url` | `str` | No | `https://console.agentblit.com` | Valid base URL | Self-hosted or staging AgentBlit |
+| `agent_id` | `str` | No | Auto-generated UUID | Any non-empty string | Reuse a stable agent identity across sessions/events |
 | `system_prompt` | `str` | No | `""` | Any instruction text | Set assistant behavior |
 | `max_history` | `int` | No | `5` | Integer `>= 1` | Keep recent messages before summarization |
 | `max_tool_rounds` | `int` | No | `25` | Integer `>= 1` | Limit LLM-tool loop iterations |
@@ -73,6 +74,7 @@ asyncio.run(main())
 - Streaming responses with `async for chunk in agent.run(...)`
 - Multi-round tool calling in one `run()`
 - Memory summarization using `max_history`
+- Default system guidance to use tools and available long-term memory tools (`retrieveRelevantMemory`, `updateMemory`) when needed
 - Automatic analytics batching (`agent_init`, `user_prompt`, `llm_call`, `tool_call`, `tools_updated`, `agent_loop_error`)
 - Custom analytics via `agent.track(event_type, properties)`
 

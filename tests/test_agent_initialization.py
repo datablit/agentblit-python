@@ -25,6 +25,18 @@ def test_agent_initialization_accepts_provider_model_format() -> None:
     assert agent.config.session_id == agent.session_id
 
 
+def test_agent_initialization_accepts_custom_agent_id() -> None:
+    agent = Agent(
+        model="openai/gpt-4o-mini",
+        api_key="test-llm-key",
+        agentblit_api_key="test-agentblit-key",
+        agent_id="my-stable-agent-id",
+    )
+
+    assert agent.agent_id == "my-stable-agent-id"
+    assert agent.config.agent_id == "my-stable-agent-id"
+
+
 @pytest.mark.parametrize(
     "model",
     [
