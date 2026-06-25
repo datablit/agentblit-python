@@ -13,7 +13,13 @@ from openai import AsyncOpenAI
 
 from agentblit.memory import ChatMemory
 from agentblit.tools import ToolRegistry
-from agentblit.types import ApprovalCallback, AgentConfig
+from agentblit.types import (
+    AgentConfig,
+    AgentRunInput,
+    ApprovalCallback,
+    ChatMessageContent,
+    OpenAIInputContentPart,
+)
 from agentblit.utils import DebugLogger, json_dumps_safe
 
 _VENDOR_BASE_URLS: dict[str, str] = {
@@ -24,10 +30,7 @@ _VENDOR_BASE_URLS: dict[str, str] = {
 }
 
 _DEFAULT_TOOL_USAGE_INSTRUCTION = (
-    "Use tools when they help answer accurately. "
-    "If long-term memory tools are available, use retrieveRelevantMemory to "
-    "recall relevant context and use updateMemory to save important new "
-    "information when needed."
+    "Use tools when they help answer accurately."
 )
 
 
@@ -75,22 +78,108 @@ def _format_messages_for_summary(messages: list[dict[str, Any]]) -> str:
             tc = m["tool_calls"]
             parts.append(f"[{i}] assistant (tool_calls): {json_dumps_safe(tc)}")
             continue
-        content = m.get("content")
-        if content is None:
-            content = ""
+        content = _serialize_content_for_summary(m.get("content"))
         parts.append(f"[{i}] {role}: {content}")
     return "\n".join(parts)
 
 
-def _compose_system_prompt(system_prompt: str) -> str:
-    """Append SDK default tool guidance unless user already included it."""
-    user_prompt = system_prompt.strip()
-    default_instruction = _DEFAULT_TOOL_USAGE_INSTRUCTION
-    if default_instruction.lower() in user_prompt.lower():
-        return user_prompt
-    if not user_prompt:
-        return default_instruction
-    return f"{user_prompt}\n\n{default_instruction}"
+def _serialize_content_for_summary(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if not isinstance(part, dict):
+                parts.append("[unsupported_content_part]")
+                continue
+            part_type = part.get("type")
+            if part_type == "text":
+                text = part.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+                else:
+                    parts.append("[invalid_text_part]")
+                continue
+            if part_type == "image_url":
+                image_payload = part.get("image_url")
+                if isinstance(image_payload, dict):
+                    url = image_payload.get("url")
+                    if isinstance(url, str):
+                        parts.append(f"[image: {url}]")
+                        continue
+                parts.append("[invalid_image_part]")
+                continue
+            if part_type == "file":
+                file_payload = part.get("file")
+                if isinstance(file_payload, dict):
+                    file_ref = (
+                        file_payload.get("file_id")
+                        or file_payload.get("filename")
+                        or "inline_data"
+                    )
+                    parts.append(f"[file: {file_ref}]")
+                else:
+                    parts.append("[invalid_file_part]")
+                continue
+            parts.append("[unsupported_content_part]")
+        return " ".join(parts).strip()
+    return str(content)
+
+
+def _validate_input_content_parts(
+    parts: list[OpenAIInputContentPart],
+) -> list[OpenAIInputContentPart]:
+    for part in parts:
+        part_type = part.get("type")
+        if part_type == "text":
+            if not isinstance(part.get("text"), str):
+                raise ValueError(
+                    "Text content part must include a string 'text' field."
+                )
+            continue
+        if part_type == "image_url":
+            payload = part.get("image_url")
+            if (
+                not isinstance(payload, dict)
+                or not isinstance(payload.get("url"), str)
+            ):
+                raise ValueError(
+                    "Image content part must include image_url.url as a string."
+                )
+            continue
+        if part_type == "file":
+            payload = part.get("file")
+            has_file_id = isinstance(payload, dict) and bool(payload.get("file_id"))
+            has_file_data = isinstance(payload, dict) and bool(
+                payload.get("file_data")
+            )
+            if not (has_file_id or has_file_data):
+                raise ValueError(
+                    "File content part must include at least one of file.file_id or file.file_data."
+                )
+            continue
+        raise ValueError(
+            "Unsupported content part type. Supported types: text, image_url, file."
+        )
+    return parts
+
+
+def _normalize_run_input(user_input: AgentRunInput) -> ChatMessageContent:
+    if isinstance(user_input, str):
+        return user_input
+    if isinstance(user_input, list):
+        return _validate_input_content_parts(user_input)
+    if isinstance(user_input, dict):
+        content = user_input.get("content")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            return _validate_input_content_parts(content)
+    raise ValueError(
+        "run input must be a string, a list of OpenAI content parts, or an object with a content field."
+    )
 
 
 class Agent:
@@ -101,12 +190,10 @@ class Agent:
 
     def __init__(
         self,
-        model: str,
         api_key: str,
         agentblit_url: str = "https://console.agentblit.com",
         agentblit_api_key: str = "",
-        agent_id: Optional[str] = None,
-        system_prompt: str = "",
+        model: Optional[str] = None,
         max_history: int = 5,
         debug: bool = False,
         timeout: float = 30.0,
@@ -121,19 +208,18 @@ class Agent:
             raise ValueError("max_history must be at least 1")
         if max_tool_rounds < 1:
             raise ValueError("max_tool_rounds must be at least 1")
-        self.vendor, self.model = _resolve_vendor_and_model(model)
-        self.llm_url = _resolve_llm_url(self.vendor)
         self.api_key = api_key
-        self.system_prompt = _compose_system_prompt(system_prompt)
         self.timeout = timeout
         self.approval_callback = approval_callback
         self.max_tool_rounds = max_tool_rounds
+        self._model_override = model.strip() if model and model.strip() else None
+        self.vendor = ""
+        self.model = ""
+        self.llm_url = ""
+        self.system_prompt = ""
+        self._client: Optional[AsyncOpenAI] = None
+        self._initialized = False
 
-        self._client = AsyncOpenAI(
-            api_key=api_key,
-            base_url=self.llm_url,
-            timeout=timeout,
-        )
         self._tools = ToolRegistry(
             base_url=agentblit_url,
             api_key=agentblit_key,
@@ -148,25 +234,51 @@ class Agent:
             summarize_fn=self._summarize_older_messages,
         )
         self._debug = DebugLogger(enabled=debug)
-        self.agent_id = (agent_id or "").strip() or str(uuid.uuid4())
+        self.agent_id = ""
         self.session_id = str(uuid.uuid4())
         self._event_base_url = agentblit_url.rstrip("/")
         self._event_api_key = agentblit_key
         self._pending_custom_events: list[dict[str, Any]] = []
         self._agent_init_sent = False
         self._tools_signature: Optional[str] = None
-        self.config = AgentConfig(
-            model=self.model,
-            vendor=self.vendor,
-            llm_url=self.llm_url,
-            agentblit_url=agentblit_url.rstrip("/"),
-            system_prompt=self.system_prompt,
-            max_history=max_history,
-            debug=debug,
-            timeout=timeout,
-            agent_id=self.agent_id,
-            session_id=self.session_id,
-        )
+        self.config: Optional[AgentConfig] = None
+
+    async def _ensure_initialized(self) -> None:
+        """Load model, system prompt, agent id, and tools from AgentBlit."""
+        remote = await self._tools.refresh_remote()
+        if not self._initialized:
+            model_input = self._model_override or remote.model
+            if not model_input.strip():
+                raise ValueError(
+                    "No model configured; set model in AgentBlit or pass model to Agent()."
+                )
+            self.agent_id = remote.id.strip()
+            if not self.agent_id:
+                raise ValueError(
+                    "AgentBlit agent response is missing id; "
+                    "check your AgentBlit API key and agent configuration."
+                )
+            self.vendor, self.model = _resolve_vendor_and_model(model_input)
+            self.llm_url = _resolve_llm_url(self.vendor)
+            self.system_prompt = remote.system_prompt.strip() or _DEFAULT_TOOL_USAGE_INSTRUCTION
+            self._client = AsyncOpenAI(
+                api_key=self.api_key,
+                base_url=self.llm_url,
+                timeout=self.timeout,
+            )
+            self.config = AgentConfig(
+                model=self.model,
+                vendor=self.vendor,
+                llm_url=self.llm_url,
+                agentblit_url=self._event_base_url,
+                system_prompt=self.system_prompt,
+                max_history=self._memory.max_history,
+                debug=self._debug.enabled,
+                timeout=self.timeout,
+                agent_id=self.agent_id,
+                session_id=self.session_id,
+            )
+            self._initialized = True
 
     @staticmethod
     def _event_timestamp() -> str:
@@ -282,6 +394,24 @@ class Agent:
             return [summary_msg]
         return [summary_msg, last_msg]
 
+    async def _build_agent_loop_error_data(self, exc: BaseException) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "error": str(exc),
+        }
+        try:
+            data["messages"] = await self._memory.build_messages_for_llm(
+                self.system_prompt
+            )
+        except Exception as memory_exc:
+            data["messages"] = self._memory.messages
+            data["messages_build_error"] = str(memory_exc)
+        try:
+            data["tools"] = self._tools.to_openai_tools()
+        except Exception as tools_exc:
+            data["tools"] = []
+            data["tools_error"] = str(tools_exc)
+        return data
+
     def track(self, event_type: str, properties: dict[str, Any]) -> None:
         """
         Queue a custom analytics event to be sent with the next run() batch.
@@ -296,6 +426,7 @@ class Agent:
         """Compress older turns using the same LLM (non-streaming)."""
         text = _format_messages_for_summary(older)
         self._debug.log("Summarizing %s older messages", len(older))
+        assert self._client is not None
         resp = await self._client.chat.completions.create(
             model=self.model,
             messages=[
@@ -318,7 +449,7 @@ class Agent:
         """Register an additional custom tool (decorated with ``@tool``)."""
         self._tools.register(fn)
 
-    async def run(self, user_message: str) -> AsyncIterator[str]:
+    async def run(self, user_input: AgentRunInput) -> AsyncIterator[str]:
         """
         Run one user turn: may involve multiple LLM rounds if tools are used.
         Yields streamed text deltas from the model's final assistant messages each round.
@@ -326,8 +457,9 @@ class Agent:
         events: list[dict[str, Any]] = list(self._pending_custom_events)
         self._pending_custom_events.clear()
         try:
-            self._memory.append({"role": "user", "content": user_message})
-            await self._tools.refresh_remote()
+            user_content = _normalize_run_input(user_input)
+            self._memory.append({"role": "user", "content": user_content})
+            await self._ensure_initialized()
             openai_tools = self._tools.to_openai_tools()
             tools_signature = json.dumps(openai_tools, sort_keys=True)
             if not self._agent_init_sent:
@@ -354,7 +486,7 @@ class Agent:
             events.append(
                 self._make_event(
                     event_type="user_prompt",
-                    data={"request": {"message": user_message}, "response": None},
+                    data={"request": {"message": user_content}, "response": None},
                 )
             )
 
@@ -384,6 +516,7 @@ class Agent:
                     kwargs["stream_options"] = {"include_usage": True}
 
                 llm_started_at = time.perf_counter()
+                assert self._client is not None
                 stream = await self._client.chat.completions.create(**kwargs)
 
                 content_parts: list[str] = []
@@ -534,7 +667,7 @@ class Agent:
             events.append(
                 self._make_event(
                     event_type="agent_loop_error",
-                    data={"error": str(exc)},
+                    data=await self._build_agent_loop_error_data(exc),
                 )
             )
             raise

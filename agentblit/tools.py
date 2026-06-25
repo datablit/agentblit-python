@@ -9,14 +9,17 @@ from typing import Any, Callable, Optional
 import httpx
 from pydantic import BaseModel, ConfigDict
 
-from agentblit.types import ApprovalCallback, ToolDefinition
+from agentblit.types import AgentBlitAgentConfig, ApprovalCallback, ToolDefinition
 from agentblit.utils import function_to_tool_schema, json_dumps_safe
 
 
-class _ToolsListResponse(BaseModel):
+class _AgentResponse(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    ok: bool
+    id: str
+    name: str = ""
+    model: str = ""
+    system_prompt: str = ""
     tools: list[dict[str, Any]] = []
 
 
@@ -42,7 +45,7 @@ def tool(
 
 class ToolRegistry:
     """
-    Merges tools from AgentBlit ``/api/tools/list`` with locally registered functions.
+    Merges tools from AgentBlit ``GET /api/1.0/agent`` with locally registered functions.
     Local tools with the same name override remote definitions.
     """
 
@@ -77,34 +80,50 @@ class ToolRegistry:
             handler=fn,
         )
 
-    async def refresh_remote(self) -> None:
-        """Fetch tool list from AgentBlit and merge into registry."""
-        url = f"{self.base_url}/api/tools/list"
+    def _apply_remote_tools(self, tools: list[dict[str, Any]]) -> None:
+        self._remote.clear()
+        for t in tools:
+            if t.get("type") != "function":
+                continue
+            fn = t.get("function")
+            if not isinstance(fn, dict):
+                continue
+            name = str(fn.get("name") or "")
+            if not name:
+                continue
+            perm = str(t.get("permission_mode", "always_allow"))
+            self._remote[name] = ToolDefinition(
+                name=name,
+                description=str(fn.get("description", "")),
+                input_schema=fn.get("parameters")
+                or {"type": "object", "properties": {}},
+                permission_mode=(
+                    "needs_approval" if perm == "needs_approval" else "always_allow"
+                ),
+            )
+
+    async def refresh_remote(self) -> AgentBlitAgentConfig:
+        """Fetch agent config (including tools) from AgentBlit and merge into registry."""
+        url = f"{self.base_url}/api/1.0/agent"
         headers = {"X-API-Key": self.api_key}
         try:
             async with self._http_client() as client:
                 r = await client.get(url, headers=headers)
                 r.raise_for_status()
-                data = _ToolsListResponse.model_validate(r.json())
+                data = _AgentResponse.model_validate(r.json())
         except httpx.HTTPError as e:
             raise RuntimeError(
                 f"AgentBlit request failed for GET {url!r}: {e}\n"
                 "Check that the server is running and AGENTBLIT_URL matches the "
                 "scheme (http vs https) and port."
             ) from e
-        if not data.ok:
-            raise RuntimeError("tools/list returned ok=false")
-        self._remote.clear()
-        for t in data.tools:
-            name = t["name"]
-            perm = t.get("permissionMode", "always_allow")
-            self._remote[name] = ToolDefinition(
-                name=name,
-                description=t.get("description", ""),
-                input_schema=t.get("inputSchema") or {"type": "object", "properties": {}},
-                permission_mode=perm,
-                output_schema=t.get("outputSchema"),
-            )
+        self._apply_remote_tools(data.tools)
+        return AgentBlitAgentConfig(
+            id=data.id,
+            name=data.name,
+            model=data.model,
+            system_prompt=data.system_prompt,
+        )
 
     def _merged(self) -> dict[str, ToolDefinition]:
         out = dict(self._remote)
@@ -200,7 +219,9 @@ class ToolRegistry:
                 }
             ]
         }
-        url = f"{self.base_url}/api/tools/call"
+        if not tool_call_id.strip():
+            return json_dumps_safe({"error": "Missing tool_call_id"})
+        url = f"{self.base_url}/api/1.0/tools/call"
         headers = {
             "X-API-Key": self.api_key,
             "Content-Type": "application/json",
@@ -216,25 +237,14 @@ class ToolRegistry:
                 "See refresh_remote() error hints for connection troubleshooting."
             ) from e
 
-        if not data.get("ok"):
-            return json_dumps_safe({"error": data})
-
         results = data.get("results") or []
         for item in results:
             if item.get("tool_call_id") == tool_call_id:
-                res = item.get("result") or {}
-                if res.get("isError"):
-                    parts = res.get("content") or []
-                    text = "".join(
-                        p.get("text", "") for p in parts if isinstance(p, dict)
-                    )
-                    return json_dumps_safe({"error": text or "Tool error"})
-                structured = res.get("structuredContent")
-                if structured is not None:
-                    return json_dumps_safe(structured)
-                parts = res.get("content") or []
-                text = "".join(
-                    p.get("text", "") for p in parts if isinstance(p, dict)
+                if "error" in item:
+                    return json_dumps_safe({"error": item.get("error")})
+                if "result" in item:
+                    return json_dumps_safe(item.get("result"))
+                return json_dumps_safe(
+                    {"error": "Missing result or error for tool_call_id"}
                 )
-                return json_dumps_safe({"result": text})
         return json_dumps_safe({"error": "No result for tool_call_id"})

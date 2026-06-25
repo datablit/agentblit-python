@@ -44,13 +44,11 @@ async def main() -> None:
     agentblit_key = _require_env("AGENTBLIT_API_KEY")
 
     agent = Agent(
-        model=os.environ.get("LLM_MODEL", "openai/gpt-4o-mini"),
         api_key=llm_key,
         agentblit_url=os.environ.get(
             "AGENTBLIT_URL", "https://console.agentblit.com"
         ),
         agentblit_api_key=agentblit_key,
-        system_prompt="You are concise.",
         max_history=5,
         debug=True,
         custom_tools=[greet, double_value],
